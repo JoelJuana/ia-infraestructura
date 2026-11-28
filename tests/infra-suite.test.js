@@ -171,6 +171,85 @@ describe('2. Motor RAG Okapi BM25 e Indexación de Directorios (api-conocimiento
     const fiscalJson = await fiscalSearch.json();
     assert.equal(fiscalJson.data[0].title, 'skills/manual-fiscal.md');
   });
+
+  it('aísla colecciones en BM25/borrado, soporta index-batch, dígitos únicos, stemming español y chunking de textos largos', async () => {
+    // 1. Ingestar colección especializada vía /index-batch sin tocar 'default'
+    const longArticleBody = Array.from(
+      { length: 30 },
+      (_, i) => `Apartado ${i + 1}. El titular registral deberá acreditar el tracto sucesivo conforme a las inscripciones previas del folio real inmobiliario.`
+    ).join('\n');
+
+    const batchRes = await fetch(`${ctx.baseUrl}/index-batch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        collection: 'juridico-test',
+        replaceCollection: true,
+        documents: [
+          {
+            title: 'normativa/ley-hipotecaria.md',
+            content: `# Ley Hipotecaria Consolidada\n\n## [LH:9] Artículo 9. Folio real.\n${longArticleBody}`,
+            metadata: { fuente: 'BOE', norma: 'LH' }
+          },
+          {
+            title: 'normativa/cccat-propiedad-horizontal.md',
+            content: '## [CCCat:553-26] Artículo 553-26. Unanimidad.\nEn el supuesto del artículo 553-26.3.a los estatutos de las comunidades regulan derechos de vuelo por plazo máximo de treinta años.',
+            metadata: { fuente: 'BOE', norma: 'CCCat' }
+          }
+        ]
+      })
+    });
+    const batchJson = await batchRes.json();
+    assert.equal(batchRes.status, 200);
+    assert.equal(batchJson.ok, true);
+    assert.equal(batchJson.data.documentsProcessed, 2);
+    // El artículo largo (>2.500 chars) debe haberse dividido en varios chunks <= 1.450 chars y sin chunk huérfano del H1
+    assert.ok(batchJson.data.chunksCreated >= 3);
+
+    // 2. Búsqueda con dígito de 1 cifra ("artículo 9 LH") y diversificación maxPerDoc: 1
+    const lhSearch = await fetch(`${ctx.baseUrl}/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        collection: 'juridico-test',
+        query: 'articulo 9 lh inscripcion',
+        limit: 3,
+        maxPerDoc: 1,
+        filter: { norma: 'LH' }
+      })
+    });
+    const lhJson = await lhSearch.json();
+    assert.equal(lhJson.ok, true);
+    assert.equal(lhJson.data.length, 1);
+    assert.equal(lhJson.data[0].title, 'normativa/ley-hipotecaria.md');
+    assert.ok(lhJson.data[0].text.length <= 1500);
+
+    // 3. Stemming en español (singular "estatuto comunidad" encuentra plural "estatutos ... comunidades") y sub-referencia "553-26"
+    const stemSearch = await fetch(`${ctx.baseUrl}/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        collection: 'juridico-test',
+        query: 'estatuto comunidad 553-26 derecho vuelo plazo maximo treinta años',
+        limit: 2
+      })
+    });
+    const stemJson = await stemSearch.json();
+    assert.equal(stemJson.ok, true);
+    assert.equal(stemJson.data[0].title, 'normativa/cccat-propiedad-horizontal.md');
+
+    // 4. Vaciar únicamente 'juridico-test' debe conservar intactos los documentos de 'default'
+    const delColRes = await fetch(`${ctx.baseUrl}/store?collection=juridico-test`, { method: 'DELETE' });
+    const delColJson = await delColRes.json();
+    assert.equal(delColJson.ok, true);
+    assert.ok(delColJson.data.remainingChunks >= 4);
+
+    const colsRes = await fetch(`${ctx.baseUrl}/collections`);
+    const colsJson = await colsRes.json();
+    const activeNames = colsJson.data.map((c) => c.collection);
+    assert.ok(activeNames.includes('default'));
+    assert.ok(!activeNames.includes('juridico-test'));
+  });
 });
 
 describe('3. Protección Anti-SSRF y Conversión Markdown (api-utilidades-scraping)', () => {

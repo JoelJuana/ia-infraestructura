@@ -1,8 +1,8 @@
 {
   "name": "api-conocimiento-rag",
-  "version": "1.0.0",
+  "version": "1.4.0",
   "type": "module",
-  "description": "API local de indexacion y busqueda semantica (RAG) de documentos y manuales de desarrollo en el monorepositorio Proyectos IA.",
+  "description": "API local de indexacion por lotes, fragmentacion semantica Markdown y busqueda hibrida Okapi BM25 multi-coleccion con lematizacion ligera en espanol.",
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js"
