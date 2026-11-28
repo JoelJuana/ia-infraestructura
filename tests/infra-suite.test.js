@@ -250,6 +250,88 @@ describe('2. Motor RAG Okapi BM25 e Indexación de Directorios (api-conocimiento
     assert.ok(activeNames.includes('default'));
     assert.ok(!activeNames.includes('juridico-test'));
   });
+
+  it('ingiere documentos HTML/JSON nativos, cruza búsquedas bilingües ES/CA y devuelve vecinos en contextWindow', async () => {
+    const htmlActaCatalan = `
+      <!DOCTYPE html>
+      <html>
+        <head><title>Acta Assemblea Mercat</title><style>.hoja-a4 { width: 210mm; }</style></head>
+        <body>
+          <section class="hoja-a4">
+            <h2>Acord Primer: Aprovació dels Estatuts i Dret de Vol</h2>
+            <p>L'assemblea de propietaris aprova per unanimitat la reserva del dret de vol sobre els magatzems i parades amb liquidació del deute pendent al tauler.</p>
+            <table>
+              <tr><th>Entitat</th><th>Quota</th></tr>
+              <tr><td>Magatzem 14</td><td>2,450%</td></tr>
+            </table>
+          </section>
+          <section class="hoja-a4">
+            <h2>Acord Segon: Règim de RCSD i Finançament</h2>
+            <p>S'aprova un covenant bancari amb ràtio mínima DSCR de 1,35x per a la inversió d'obres comunitàries.</p>
+          </section>
+        </body>
+      </html>
+    `;
+
+    const jsonCatalogo = JSON.stringify({
+      description: 'Resoluciones verificadas de prueba',
+      resolutions: [
+        {
+          id: 'RES-TEST-01',
+          referencia_oficial: 'Resolución DGDyEJ de prueba sobre voto presunto',
+          preceptos: ['CCCat:553-26.3'],
+          criterio: 'El cómputo del mes de oposición de propietarios ausentes se realiza de fecha a fecha.'
+        }
+      ]
+    });
+
+    const batchRes = await fetch(`${ctx.baseUrl}/index-batch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        collection: 'bilingue-test',
+        replaceCollection: true,
+        documents: [
+          { title: 'actas/acta_assemblea.html', content: htmlActaCatalan },
+          { title: 'doctrina/catalogo.json', content: jsonCatalogo }
+        ]
+      })
+    });
+    assert.equal(batchRes.status, 200);
+
+    // Consultar en CASTELLANO ("asamblea derecho de vuelo almacenes deuda tablon") y recuperar el HTML escrito en CATALÁN + ventana contigua
+    const esQueryRes = await fetch(`${ctx.baseUrl}/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        collection: 'bilingue-test',
+        query: 'asamblea derecho de vuelo almacenes deuda tablon',
+        limit: 2,
+        includeNeighbors: 1
+      })
+    });
+    const esQueryJson = await esQueryRes.json();
+    assert.equal(esQueryJson.ok, true);
+    assert.equal(esQueryJson.data[0].title, 'actas/acta_assemblea.html');
+    assert.match(esQueryJson.data[0].text, /Magatzem 14/);
+    assert.ok(esQueryJson.data[0].neighborsIncluded >= 1);
+    assert.match(esQueryJson.data[0].contextWindow, /Acord Segon/);
+
+    // Consultar JSON indexado por código de precepto
+    const jsonSearchRes = await fetch(`${ctx.baseUrl}/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        collection: 'bilingue-test',
+        query: '553-26.3 oposicion ausentes fecha',
+        limit: 1
+      })
+    });
+    const jsonSearchData = await jsonSearchRes.json();
+    assert.equal(jsonSearchData.data[0].title, 'doctrina/catalogo.json');
+
+    await fetch(`${ctx.baseUrl}/store?collection=bilingue-test`, { method: 'DELETE' });
+  });
 });
 
 describe('3. Protección Anti-SSRF y Conversión Markdown (api-utilidades-scraping)', () => {

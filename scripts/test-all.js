@@ -18,6 +18,7 @@ const FILES_TO_CHECK = [
   'packages/shared/index.cjs',
   'scripts/infra-runner.js',
   'scripts/watch-logs.js',
+  'scripts/sync-rag-ecosystem.js',
   'infra-gateway/server.js',
   'infra-github/server.js',
   'infra-firebase/server.js',

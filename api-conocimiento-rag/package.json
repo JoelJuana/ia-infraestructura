@@ -1,8 +1,8 @@
 {
   "name": "api-conocimiento-rag",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "type": "module",
-  "description": "API local de indexacion por lotes, fragmentacion semantica Markdown y busqueda hibrida Okapi BM25 multi-coleccion con lematizacion ligera en espanol.",
+  "description": "API local de indexacion por lotes, ingesta nativa Markdown/HTML/JSON, puente bilingue ES/CA y busqueda hibrida Okapi BM25 multi-coleccion.",
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js"

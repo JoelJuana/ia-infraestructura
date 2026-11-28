@@ -19,7 +19,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const STORE_PATH = process.env.RAG_STORE_PATH || path.resolve(__dirname, 'data', 'store.json');
 
-const RAG_VERSION = '1.4.0';
+const RAG_VERSION = '1.5.0';
 const app = express();
 const PORT = Number(process.env.PORT || process.env.RAG_SERVICE_PORT || 3600);
 
@@ -37,8 +37,55 @@ const STOP_WORDS = new Set([
   'entre', 'hasta', 'desde', 'ante', 'bajo', 'tras', 'hacia', 'segun', 'mediante', 'como',
   'cuando', 'donde', 'quien', 'cual', 'cuales', 'que', 'este', 'esta', 'esto', 'estos', 'estas',
   'ese', 'esa', 'eso', 'esos', 'esas', 'aquel', 'aquella', 'tambien', 'solo',
+  // Partículas vacías frecuentes en catalán e inglés para búsquedas bilingües limpias
+  'els', 'les', 'als', 'dels', 'una', 'uns', 'unes', 'per', 'amb', 'sense', 'sota', 'cap', 'com', 'mes',
   'the', 'and', 'for', 'with', 'from', 'that', 'this', 'are', 'was', 'were', 'into', 'onto'
 ]);
+
+/**
+ * Grupos de equivalencia léxica bidireccional (Castellano <-> Catalán jurídico/registral + Acrónimos financieros).
+ */
+const DOMAIN_SYNONYM_GROUPS = [
+  ['vuelo', 'vol', 'sobreelevacion', 'sobreelevacio'],
+  ['estatuto', 'estatutos', 'estatut', 'estatuts'],
+  ['comunidad', 'comunidades', 'comunitat', 'comunitats'],
+  ['propietario', 'propietarios', 'propietari', 'propietaris'],
+  ['junta', 'juntas', 'juntes', 'asamblea', 'assemblea'],
+  ['acta', 'actas', 'actes'],
+  ['acuerdo', 'acuerdos', 'acord', 'acords'],
+  ['deuda', 'deudas', 'deute', 'deutes', 'moroso', 'morosos', 'morosidad', 'morositat'],
+  ['recibo', 'recibos', 'rebut', 'rebuts', 'cuota', 'cuotas', 'quota', 'quotes'],
+  ['tablon', 'tauler', 'edicto', 'edicte'],
+  ['ausente', 'ausentes', 'absent', 'absents'],
+  ['oposicion', 'oposicio'],
+  ['almacen', 'almacenes', 'magatzem', 'magatzems', 'trastero', 'trasteros', 'traster'],
+  ['parada', 'paradas', 'parades'],
+  ['aparcamiento', 'garaje', 'aparcament', 'garatge'],
+  ['cubierta', 'coberta', 'terraza', 'terrassa', 'forjado', 'forjat'],
+  ['ascensor', 'ascensors', 'servidumbre', 'servitud'],
+  ['vivienda', 'viviendas', 'habitatge', 'habitatges', 'turistico', 'turistic', 'hut'],
+  ['presidente', 'president', 'secretario', 'secretari'],
+  ['escritura', 'escriptura', 'notario', 'notari', 'registro', 'registre', 'inscripcion', 'inscripcio'],
+  ['dscr', 'rcsd', 'cobertura'],
+  ['ltv', 'ltc', 'apalancamiento'],
+  ['capex', 'inversion', 'presupuesto'],
+  ['opex', 'explotacion'],
+  ['tir', 'irr', 'van', 'npv', 'payback'],
+  ['leasing', 'arrendamiento', 'iedmt', 'matriculacion'],
+  ['farmacia', 'botica'],
+  ['rele', 'reles', 'fusible', 'fusibles', 'esquema', 'circuito']
+];
+
+const SYNONYM_MAP = new Map();
+for (const group of DOMAIN_SYNONYM_GROUPS) {
+  for (const term of group) {
+    if (!SYNONYM_MAP.has(term)) SYNONYM_MAP.set(term, new Set());
+    const bucket = SYNONYM_MAP.get(term);
+    for (const peer of group) {
+      if (peer !== term) bucket.add(peer);
+    }
+  }
+}
 
 app.use(localSecurityMiddleware);
 app.use(cors(createLocalCorsOptions()));
@@ -80,6 +127,7 @@ function isIndexableToken(token) {
  */
 function extractBaseTokens(text) {
   return normalizeRawText(text)
+    .replace(/l·l/g, 'll')
     .replace(/[^a-z0-9.\s-]/g, ' ')
     .replace(/(^|\s)[.-]+|[.-]+(?=\s|$)/g, ' ')
     .split(/\s+/)
@@ -97,7 +145,6 @@ function expandCompoundTokens(baseTokens) {
 
     const addedLocal = new Set([token]);
 
-    // Prefijos jerárquicos separados por punto (ej. 553-26.3.a -> 553-26 y 553-26.3)
     if (token.includes('.')) {
       const dotParts = token.split('.');
       let prefix = dotParts[0];
@@ -114,7 +161,6 @@ function expandCompoundTokens(baseTokens) {
       }
     }
 
-    // Sub-segmentos individuales alfanuméricos
     const segments = token.split(/[.-]+/);
     for (const seg of segments) {
       if (isIndexableToken(seg) && !addedLocal.has(seg)) {
@@ -127,8 +173,7 @@ function expandCompoundTokens(baseTokens) {
 }
 
 /**
- * Lematizador ligero determinista en español para unificar plurales, adverbios en -mente y género nominal/adjetival.
- * No altera siglas cortas, números ni identificadores técnicos con dígitos.
+ * Lematizador ligero determinista hispano-catalán para unificar plurales, adverbios y género nominal/adjetival.
  */
 function stemSpanish(token) {
   if (!/^[a-z]{4,}$/.test(token)) return token;
@@ -136,10 +181,14 @@ function stemSpanish(token) {
 
   if (word.length > 7 && word.endsWith('mente')) {
     word = word.slice(0, -5);
+  } else if (word.length > 6 && word.endsWith('ment')) {
+    word = word.slice(0, -4);
   }
 
   if (word.endsWith('ciones') && word.length >= 7) {
     word = `${word.slice(0, -6)}cion`;
+  } else if (word.endsWith('cions') && word.length >= 6) {
+    word = `${word.slice(0, -5)}cio`;
   } else if (word.endsWith('siones') && word.length >= 7) {
     word = `${word.slice(0, -6)}sion`;
   } else if (word.endsWith('ces') && word.length >= 5) {
@@ -148,6 +197,8 @@ function stemSpanish(token) {
     word = word.slice(0, -2);
   } else if (/[aeiou]s$/.test(word) && word.length >= 5) {
     word = word.slice(0, -1);
+  } else if (/[dlrnt]s$/.test(word) && word.length >= 6) {
+    word = word.slice(0, -1);
   }
 
   if (word.length >= 6 && /[oa]$/.test(word)) {
@@ -155,6 +206,199 @@ function stemSpanish(token) {
   }
 
   return word;
+}
+
+/**
+ * Decodifica entidades HTML frecuentes en documentos editoriales y normativos.
+ */
+function decodeHtmlEntities(htmlText) {
+  const named = {
+    nbsp: ' ',
+    amp: '&',
+    lt: '<',
+    gt: '>',
+    quot: '"',
+    apos: "'",
+    euro: '€',
+    middot: '·',
+    mdash: '—',
+    ndash: '–',
+    laquo: '«',
+    raquo: '»',
+    sect: '§',
+    ordm: 'º',
+    ordf: 'ª',
+    copy: '©',
+    bull: '•',
+    rarr: '→',
+    larr: '←'
+  };
+
+  return String(htmlText || '')
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&([a-z0-9]+);/gi, (full, name) => {
+      const key = name.toLowerCase();
+      return Object.prototype.hasOwnProperty.call(named, key) ? named[key] : full;
+    });
+}
+
+/**
+ * Convierte documentos HTML (ej. .hoja-a4 de dossieres, actas, estatutos o circuitos técnicos) a Markdown semántico.
+ */
+function convertHtmlToSemanticMarkdown(rawHtml) {
+  let html = String(rawHtml || '');
+  const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const docHtmlTitle = titleMatch ? decodeHtmlEntities(titleMatch[1].replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim() : '';
+
+  html = html
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<(script|style|svg|noscript|head|iframe)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
+
+  // Convertir tablas HTML en filas Markdown legibles | c1 | c2 |
+  html = html.replace(/<table\b[^>]*>([\s\S]*?)<\/table>/gi, (_, tableInner) => {
+    const rows = [];
+    const trRegex = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
+    let trMatch;
+    while ((trMatch = trRegex.exec(tableInner)) !== null) {
+      const cells = [];
+      const cellRegex = /<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi;
+      let cellMatch;
+      while ((cellMatch = cellRegex.exec(trMatch[1])) !== null) {
+        const cellText = decodeHtmlEntities(cellMatch[1].replace(/<[^>]+>/g, ' '))
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (cellText) cells.push(cellText);
+      }
+      if (cells.length > 0) {
+        rows.push(`| ${cells.join(' | ')} |`);
+      }
+    }
+    return rows.length > 0 ? `\n${rows.join('\n')}\n` : ' ';
+  });
+
+  // Convertir encabezados H1..H4 a sintaxis Markdown
+  html = html.replace(/<h([1-4])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_, level, inner) => {
+    const hashes = '#'.repeat(Number(level));
+    const clean = decodeHtmlEntities(inner.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+    return clean ? `\n\n${hashes} ${clean}\n` : '\n';
+  });
+
+  // Listas y bloques estructurales
+  html = html
+    .replace(/<li\b[^>]*>/gi, '\n- ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|section|article|header|blockquote|ul|ol|dl|dt|dd)>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ');
+
+  let md = decodeHtmlEntities(html)
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n[ \t]+/g, '\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  if (docHtmlTitle && !/^#\s+/m.test(md)) {
+    md = `# ${docHtmlTitle}\n\n${md}`;
+  }
+
+  return md;
+}
+
+/**
+ * Convierte catálogos o metadatos JSON estructurados (ej. catalogo_resoluciones_cccat.json) a Markdown semántico.
+ */
+function convertJsonToSemanticMarkdown(rawJson, fallbackTitle = 'Documento JSON') {
+  let parsed;
+  try {
+    parsed = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
+  } catch {
+    return String(rawJson || '');
+  }
+
+  if (!parsed || typeof parsed !== 'object') return String(parsed ?? '');
+
+  // Ignorar archivos JSON Schema puros
+  if (parsed.$schema && parsed.properties) {
+    return '';
+  }
+
+  const lines = [];
+  const topTitle = parsed.title || parsed.name || parsed.description || fallbackTitle;
+  lines.push(`# ${String(topTitle).trim()}\n`);
+
+  const formatEntryObject = (item, idx) => {
+    if (!item || typeof item !== 'object') return;
+    const idPart = item.id || item.key || item.code || item.slug || `${idx + 1}`;
+    const labelPart = item.referencia_oficial || item.title || item.heading || item.materia || item.name || '';
+    lines.push(`## [${idPart}] ${labelPart}`.trim());
+
+    for (const [k, v] of Object.entries(item)) {
+      if (v === null || v === undefined || v === '') continue;
+      if (k === 'id' || k === 'key') continue;
+      if (Array.isArray(v)) {
+        const joined = v.map((x) => (typeof x === 'object' ? JSON.stringify(x) : String(x))).join(', ');
+        if (joined) lines.push(`- **${k}**: ${joined}`);
+      } else if (typeof v === 'object') {
+        lines.push(`- **${k}**: ${JSON.stringify(v)}`);
+      } else {
+        lines.push(`- **${k}**: ${String(v)}`);
+      }
+    }
+    lines.push('');
+  };
+
+  if (Array.isArray(parsed)) {
+    parsed.forEach(formatEntryObject);
+    return lines.join('\n').trim();
+  }
+
+  // Buscar si el objeto raíz envuelve una colección principal de entradas (ej. resolutions, items, projects, rules)
+  const arrayEntries = Object.entries(parsed).filter(([, val]) => Array.isArray(val) && val.length > 0 && typeof val[0] === 'object');
+  if (arrayEntries.length > 0) {
+    for (const [arrKey, arrVal] of arrayEntries) {
+      lines.push(`### Colección: ${arrKey}\n`);
+      arrVal.forEach(formatEntryObject);
+    }
+    return lines.join('\n').trim();
+  }
+
+  // Objeto plano de configuración o metadatos editoriales
+  for (const [k, v] of Object.entries(parsed)) {
+    if (v === null || v === undefined || v === '') continue;
+    if (typeof v === 'object') {
+      lines.push(`- **${k}**: ${JSON.stringify(v)}`);
+    } else {
+      lines.push(`- **${k}**: ${String(v)}`);
+    }
+  }
+  return lines.join('\n').trim();
+}
+
+/**
+ * Normaliza automáticamente el contenido entrante según formato explícito o detección heurística HTML/JSON.
+ */
+function normalizeIncomingContent(rawContent, title = '', explicitFormat = '') {
+  const text = String(rawContent || '').trim();
+  if (!text) return '';
+
+  const fmt = String(explicitFormat || '').toLowerCase();
+  const lowerTitle = String(title || '').toLowerCase();
+
+  if (
+    fmt === 'html'
+    || lowerTitle.endsWith('.html')
+    || lowerTitle.endsWith('.htm')
+    || /^(<!doctype\s+html|<html\b|<section\s+class=)/i.test(text)
+  ) {
+    return convertHtmlToSemanticMarkdown(text);
+  }
+
+  if (fmt === 'json' || lowerTitle.endsWith('.json')) {
+    return convertJsonToSemanticMarkdown(text, title);
+  }
+
+  return text;
 }
 
 /**
@@ -187,14 +431,12 @@ function splitOversizedText(text, maxChars = DEFAULT_MAX_CHUNK_CHARS, overlapCha
   const trimmed = text.trim();
   if (trimmed.length <= maxChars) return [trimmed];
 
-  // 1. Intentar agrupar primero por líneas / apartados naturales
   const lines = trimmed.split('\n');
   const segments = [];
   for (const line of lines) {
     if (line.length <= maxChars) {
       segments.push(line);
     } else {
-      // Línea individual gigante: cortar por fin de oración o espacio cercano
       let cursor = 0;
       while (cursor < line.length) {
         let end = Math.min(line.length, cursor + maxChars);
@@ -215,7 +457,6 @@ function splitOversizedText(text, maxChars = DEFAULT_MAX_CHUNK_CHARS, overlapCha
     }
   }
 
-  // 2. Empaquetar segmentos hasta maxChars manteniendo solapamiento contextual suave
   const chunks = [];
   let buffer = [];
   let bufferLen = 0;
@@ -225,7 +466,6 @@ function splitOversizedText(text, maxChars = DEFAULT_MAX_CHUNK_CHARS, overlapCha
     if (buffer.length > 0 && bufferLen + segLen > maxChars) {
       chunks.push(buffer.join('\n').trim());
 
-      // Conservar cola como solapamiento para no cortar referencias cruzadas entre apartados
       const overlapBuffer = [];
       let overlapLen = 0;
       for (let i = buffer.length - 1; i >= 0; i--) {
@@ -263,7 +503,6 @@ function chunkDocumentSemantically(rawContent, options = {}) {
   const fullTrimmed = body.trim();
   if (!fullTrimmed) return [];
 
-  // Parsear secciones respetando bloques ```
   const lines = fullTrimmed.split('\n');
   const rawSections = [];
   let currentHeadingLine = '';
@@ -298,7 +537,6 @@ function chunkDocumentSemantically(rawContent, options = {}) {
     });
   }
 
-  // Fusionar encabezados vacíos ("huérfanos") como contexto jerárquico de la siguiente sección con contenido
   const mergedSections = [];
   let pendingHeadings = [];
 
@@ -325,7 +563,6 @@ function chunkDocumentSemantically(rawContent, options = {}) {
     });
   }
 
-  // Si el documento entero solo tenía encabezados sin cuerpo pero supera el mínimo, conservar como único bloque
   if (mergedSections.length === 0 && pendingHeadings.length > 0) {
     const joined = pendingHeadings.join('\n').trim();
     if (joined.length >= MIN_MEANINGFUL_CHARS) {
@@ -348,7 +585,6 @@ function chunkDocumentSemantically(rawContent, options = {}) {
       continue;
     }
 
-    // Si no tiene encabezado Markdown (texto plano multi-párrafo), separar por párrafos agrupando micro-bloques
     if (!sec.headerPrefix) {
       const paragraphs = sec.body.split(/\n\s*\n+/).map((p) => p.trim()).filter(Boolean);
       let acc = '';
@@ -369,7 +605,6 @@ function chunkDocumentSemantically(rawContent, options = {}) {
         if (!acc) {
           acc = p;
         } else if (acc.length < 80 || (acc.length + p.length + 2 <= Math.min(450, maxChars))) {
-          // Fusionar párrafos diminutos para mantener contexto suficiente
           acc = `${acc}\n\n${p}`;
         } else {
           if (acc.length >= MIN_MEANINGFUL_CHARS) {
@@ -384,7 +619,6 @@ function chunkDocumentSemantically(rawContent, options = {}) {
       continue;
     }
 
-    // Sección con encabezado Markdown: si cabe en maxChars se conserva íntegra
     if (fullSectionText.length <= maxChars) {
       finalChunks.push({
         section: sec.sectionLabel,
@@ -393,7 +627,6 @@ function chunkDocumentSemantically(rawContent, options = {}) {
       continue;
     }
 
-    // Sección extensa (> maxChars): trocear cuerpo inyectando el encabezado contextual en cada parte
     const headerBudget = Math.min(240, sec.headerPrefix.length + 16);
     const bodyBudget = Math.max(400, maxChars - headerBudget);
     const bodyPieces = splitOversizedText(sec.body, bodyBudget, overlapChars);
@@ -630,7 +863,35 @@ try {
 }
 
 /**
- * Calcula la puntuación Okapi BM25 híbrida (léxica exacta + raíz morfológica en español + título/sección + frase exacta).
+ * Construye los pares de búsqueda expandiendo sinónimos bilingües ES/CA y financieros con peso controlado.
+ */
+function buildQueryPairsWithSynonyms(expandedQueryTokens) {
+  const pairs = [];
+  const seenTokens = new Set();
+
+  for (const token of expandedQueryTokens) {
+    seenTokens.add(token);
+    pairs.push({ token, stem: stemSpanish(token), weight: 1.0 });
+  }
+
+  for (const token of expandedQueryTokens) {
+    const synBucket = SYNONYM_MAP.get(token);
+    if (!synBucket) continue;
+    let addedForToken = 0;
+    for (const syn of synBucket) {
+      if (seenTokens.has(syn)) continue;
+      seenTokens.add(syn);
+      pairs.push({ token: syn, stem: stemSpanish(syn), weight: 0.8 });
+      addedForToken += 1;
+      if (addedForToken >= 4) break;
+    }
+  }
+
+  return pairs;
+}
+
+/**
+ * Calcula la puntuación Okapi BM25 híbrida (léxica exacta + raíz hispano-catalana + sinónimos de dominio + frase exacta).
  */
 function scoreChunkBM25(queryPairs, cleanQuery, chunk, targetCollection = null) {
   const stats = targetCollection ? collectionStats.get(targetCollection) : null;
@@ -648,30 +909,30 @@ function scoreChunkBM25(queryPairs, cleanQuery, chunk, targetCollection = null) 
   const titleTokenSet = chunk.titleTokenSet;
   const titleStemSet = chunk.titleStemSet;
 
-  for (const { token, stem } of queryPairs) {
+  for (const { token, stem, weight = 1.0 } of queryPairs) {
     const exactTf = tfMap[token] || 0;
     const df = dfMap.get(token) || 0;
     const exactIdf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
 
     if (exactTf > 0) {
       const norm = exactTf + BM25_K1 * (1 - BM25_B + BM25_B * (docLen / avgLen));
-      score += exactIdf * ((exactTf * (BM25_K1 + 1)) / norm) * 2.5;
+      score += weight * exactIdf * ((exactTf * (BM25_K1 + 1)) / norm) * 2.5;
     } else if (stem && stem !== token) {
       const stemTf = stemTfMap[stem] || 0;
       if (stemTf > 0) {
         const sDf = stemDfMap.get(stem) || 0;
         const stemIdf = Math.log(1 + (N - sDf + 0.5) / (sDf + 0.5));
         const norm = stemTf + BM25_K1 * (1 - BM25_B + BM25_B * (docLen / avgLen));
-        score += stemIdf * ((stemTf * (BM25_K1 + 1)) / norm) * 1.9;
+        score += weight * stemIdf * ((stemTf * (BM25_K1 + 1)) / norm) * 1.9;
       }
     }
 
     if (titleTokenSet?.has(token)) {
-      score += 2.0 + exactIdf * 1.5;
+      score += weight * (2.0 + exactIdf * 1.5);
     } else if (stem && stem !== token && titleStemSet?.has(stem)) {
       const sDf = stemDfMap.get(stem) || 0;
       const stemIdf = Math.log(1 + (N - sDf + 0.5) / (sDf + 0.5));
-      score += 1.3 + stemIdf * 1.1;
+      score += weight * (1.3 + stemIdf * 1.1);
     }
   }
 
@@ -700,7 +961,7 @@ function matchesMetadataFilter(chunkMetadata, filter) {
 }
 
 /**
- * Indexa un documento en memoria por par (collection, title) usando fragmentación semántica Markdown.
+ * Indexa un documento en memoria por par (collection, title) convirtiendo automáticamente Markdown/HTML/JSON.
  */
 function upsertDocumentInMemory(title, content, metadata = {}, rawCollection = null, chunkOptions = {}) {
   const normCol = normalizeCollection(rawCollection, metadata);
@@ -710,7 +971,12 @@ function upsertDocumentInMemory(title, content, metadata = {}, rawCollection = n
   );
   const replacedChunks = previousLength - documentStore.length;
 
-  const semanticPieces = chunkDocumentSemantically(content, chunkOptions);
+  const normalizedContent = normalizeIncomingContent(content, title, chunkOptions.format);
+  if (!normalizedContent) {
+    return { collection: normCol, chunksCreated: 0, replacedChunks };
+  }
+
+  const semanticPieces = chunkDocumentSemantically(normalizedContent, chunkOptions);
   const newChunks = [];
   const nowIso = new Date().toISOString();
   const baseTs = Date.now();
@@ -777,6 +1043,38 @@ function toPublicChunk(chunk, score) {
   return { ...publicFields, score };
 }
 
+/**
+ * Adjunta opcionalmente la ventana de fragmentos contiguos del mismo documento (includeNeighbors > 0).
+ */
+function attachNeighborContext(publicChunk, radius = 1) {
+  const r = Math.min(3, Math.max(0, Math.floor(Number(radius) || 0)));
+  if (r === 0) return publicChunk;
+
+  const currentIdx = publicChunk.metadata?.paragraphIndex;
+  if (typeof currentIdx !== 'number') return publicChunk;
+
+  const siblings = documentStore
+    .filter(
+      (c) =>
+        (c.collection || 'default') === (publicChunk.collection || 'default')
+        && c.title === publicChunk.title
+        && typeof c.metadata?.paragraphIndex === 'number'
+        && c.metadata.paragraphIndex >= currentIdx - r
+        && c.metadata.paragraphIndex <= currentIdx + r
+    )
+    .sort((a, b) => a.metadata.paragraphIndex - b.metadata.paragraphIndex);
+
+  if (siblings.length <= 1) {
+    return { ...publicChunk, contextWindow: publicChunk.text, neighborsIncluded: 0 };
+  }
+
+  return {
+    ...publicChunk,
+    contextWindow: siblings.map((s) => s.text).join('\n\n---\n\n'),
+    neighborsIncluded: siblings.length - 1
+  };
+}
+
 // --- Endpoints ---
 
 // 1. Root: Información de la API
@@ -788,7 +1086,7 @@ app.get('/', (_req, res) => {
     data: {
       name: 'Proyectos IA - API de Conocimiento & RAG',
       version: RAG_VERSION,
-      rankingEngine: 'Okapi BM25 + Spanish Stemming + Semantic Chunker + Collections',
+      rankingEngine: 'Okapi BM25 + Bilingual ES/CA Synonyms + HTML/JSON/MD Chunker + Collections',
       totalDocuments: uniqueDocs,
       totalIndexedChunks: documentStore.length,
       vocabularySize: corpusDocFreq.size,
@@ -846,9 +1144,9 @@ app.get('/documents', (req, res) => {
   });
 });
 
-// 2. POST: Indexar nuevo texto / archivo (con Upsert automático por collection + title)
+// 2. POST: Indexar nuevo texto / archivo (con Upsert automático por collection + title y soporte Markdown/HTML/JSON)
 app.post('/index', (req, res) => {
-  const { title, content, metadata = {}, collection, maxChars, overlapChars } = req.body;
+  const { title, content, metadata = {}, collection, format, maxChars, overlapChars } = req.body;
 
   if (!title || !content) {
     return res.status(400).json({
@@ -864,7 +1162,7 @@ app.post('/index', (req, res) => {
       content,
       metadata,
       collection,
-      { maxChars, overlapChars }
+      { format, maxChars, overlapChars }
     );
     rebuildCorpusStats();
     scheduleSaveStore();
@@ -931,7 +1229,7 @@ app.post('/index-batch', (req, res) => {
         doc.content,
         doc.metadata || {},
         doc.collection || targetBatchCol || 'default',
-        { maxChars, overlapChars }
+        { format: doc.format, maxChars, overlapChars }
       );
       documentsProcessed += 1;
       totalChunksCreated += chunksCreated;
@@ -962,11 +1260,12 @@ app.post('/index-batch', (req, res) => {
   }
 });
 
-// 2.5 POST: Indexar recursivamente una carpeta local de documentación (.md, .mdx, .txt)
+// 2.5 POST: Indexar recursivamente una carpeta local (.md, .mdx, .txt, .html, .json)
 app.post('/index-directory', async (req, res) => {
   const {
     directoryPath,
-    extensions = ['.md', '.mdx', '.txt'],
+    extensions = ['.md', '.mdx', '.txt', '.html', '.json'],
+    excludePatterns = [],
     titlePrefix = '',
     collection,
     maxChars,
@@ -992,11 +1291,16 @@ app.post('/index-directory', async (req, res) => {
 
   const normCol = normalizeCollection(collection);
   const allowedExt = new Set(
-    (Array.isArray(extensions) ? extensions : ['.md', '.mdx', '.txt']).map((e) =>
+    (Array.isArray(extensions) ? extensions : ['.md', '.mdx', '.txt', '.html', '.json']).map((e) =>
       e.startsWith('.') ? e.toLowerCase() : `.${e.toLowerCase()}`
     )
   );
-  const ignoredDirs = new Set(['node_modules', '.git', 'dist', 'build', '.astro', '.next', '.infra-logs']);
+  const ignoredDirs = new Set([
+    'node_modules', '.git', 'dist', 'build', '.astro', '.next', '.infra-logs', 'preview', 'uploads'
+  ]);
+  const normalizedExcludes = Array.isArray(excludePatterns)
+    ? excludePatterns.map((p) => String(p).toLowerCase())
+    : [];
 
   let filesIndexed = 0;
   let chunksCreatedTotal = 0;
@@ -1015,12 +1319,24 @@ app.post('/index-directory', async (req, res) => {
       const ext = path.extname(entry.name).toLowerCase();
       if (!allowedExt.has(ext)) continue;
 
+      const lowerName = entry.name.toLowerCase();
+      if (lowerName.endsWith('.schema.json') || lowerName === 'package.json' || lowerName === 'package-lock.json') {
+        continue;
+      }
+
       const fullFilePath = path.join(currentDir, entry.name);
+      const relPath = path.relative(resolvedRoot, fullFilePath).replace(/\\/g, '/');
+      const relLower = relPath.toLowerCase();
+
+      if (normalizedExcludes.some((pat) => pat && relLower.includes(pat))) {
+        continue;
+      }
+
       const stats = await fs.promises.stat(fullFilePath);
-      if (stats.size > 4 * 1024 * 1024) continue;
+      const maxBytes = ext === '.json' ? 512 * 1024 : 4 * 1024 * 1024;
+      if (stats.size > maxBytes) continue;
 
       const content = await fs.promises.readFile(fullFilePath, 'utf-8');
-      const relPath = path.relative(resolvedRoot, fullFilePath).replace(/\\/g, '/');
       const docTitle = titlePrefix ? `${titlePrefix}/${relPath}` : relPath;
 
       const { chunksCreated } = upsertDocumentInMemory(
@@ -1028,13 +1344,16 @@ app.post('/index-directory', async (req, res) => {
         content,
         {
           sourcePath: fullFilePath,
-          relativePath: relPath
+          relativePath: relPath,
+          format: ext.slice(1)
         },
         normCol,
-        { maxChars, overlapChars }
+        { format: ext.slice(1), maxChars, overlapChars }
       );
-      filesIndexed += 1;
-      chunksCreatedTotal += chunksCreated;
+      if (chunksCreated > 0) {
+        filesIndexed += 1;
+        chunksCreatedTotal += chunksCreated;
+      }
     }
   }
 
@@ -1064,7 +1383,7 @@ app.post('/index-directory', async (req, res) => {
   }
 });
 
-// 3. POST: Buscar pasajes relevantes (Retrieval BM25 global o aislado por colección + filtros y diversificación)
+// 3. POST: Buscar pasajes relevantes (Retrieval BM25 + sinónimos ES/CA + filtros + vecinos contextuales)
 app.post('/search', (req, res) => {
   const {
     query,
@@ -1072,7 +1391,8 @@ app.post('/search', (req, res) => {
     collection,
     minScore = 0,
     maxPerDoc = 0,
-    filter = null
+    filter = null,
+    includeNeighbors = 0
   } = req.body;
 
   const targetCol = collection || req.query?.collection
@@ -1100,10 +1420,7 @@ app.post('/search', (req, res) => {
       });
     }
 
-    const queryPairs = expandedQueryTokens.map((token) => ({
-      token,
-      stem: stemSpanish(token)
-    }));
+    const queryPairs = buildQueryPairsWithSynonyms(expandedQueryTokens);
     const cleanQuery = baseQueryTokens.join(' ');
     const minScoreThreshold = Math.max(0, Number(minScore) || 0);
 
@@ -1122,6 +1439,7 @@ app.post('/search', (req, res) => {
 
     const maxResults = Math.min(50, Math.max(1, Number(limit) || 3));
     const capPerDoc = Math.max(0, Number(maxPerDoc) || 0);
+    const neighborRadius = Math.min(3, Math.max(0, Math.floor(Number(includeNeighbors) || 0)));
     const cleanResults = [];
     const docCounts = new Map();
 
@@ -1132,7 +1450,7 @@ app.post('/search', (req, res) => {
         if (used >= capPerDoc) continue;
         docCounts.set(docKey, used + 1);
       }
-      cleanResults.push(item);
+      cleanResults.push(neighborRadius > 0 ? attachNeighborContext(item, neighborRadius) : item);
       if (cleanResults.length >= maxResults) break;
     }
 
@@ -1267,4 +1585,12 @@ if (process.env.NODE_ENV !== 'test') {
   });
 }
 
-export { app, saveStoreSync, chunkDocumentSemantically, extractBaseTokens, stemSpanish };
+export {
+  app,
+  saveStoreSync,
+  chunkDocumentSemantically,
+  convertHtmlToSemanticMarkdown,
+  convertJsonToSemanticMarkdown,
+  extractBaseTokens,
+  stemSpanish
+};
