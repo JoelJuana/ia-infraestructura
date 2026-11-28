@@ -12,7 +12,7 @@ Microservicio local (`v1.4.0`) encargado de la indexación transaccional por lot
 ## Funciones Clave
 
 1. **Fragmentación Semántica Markdown (Semantic Chunker)**: Agrupa el contenido por secciones de encabezado (`#`–`####`) respetando bloques de código cercados, fusiona encabezados huérfanos con la sección siguiente y divide artículos extensos (`> 1.400` caracteres) con solapamiento contextual e inyección automática del encabezado de sección.
-2. **Tokenización Técnica/Jurídica y Stemming en Español**: Conserva dígitos individuales (`art. 9 LH`, `Gate 0`) y referencias jerárquicas compuestas (`553-26.3`, `12.2`), expande sub-tokens con guion (`infra-firebase`) y aplica lematización determinista en español (plurales, género y adverbios en `-mente`)100% nativa en ARM64.
+2. **Tokenización Técnica/Jurídica y Stemming en Español**: Conserva dígitos individuales (`art. 9 LH`, `Gate 0`) y referencias jerárquicas compuestas (`553-26.3`, `12.2`), expande sub-tokens con guion (`infra-firebase`) y aplica lematización determinista en español (plurales, género y adverbios en `-mente`) 100% nativa en ARM64.
 3. **Búsqueda Avanzada e Indexación por Lotes**: Admite filtrado por metadatos (`filter`), umbral de relevancia (`minScore`), diversificación máxima por documento (`maxPerDoc`) e ingesta masiva atómica mediante `POST /index-batch`.
 
 ## Endpoints del Servicio
