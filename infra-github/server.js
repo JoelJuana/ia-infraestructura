@@ -59,6 +59,21 @@ function resetOctokit() {
   octokitInstance = null;
 }
 
+// Resolver owner/repo permitiendo override por query o body sin mutar .env
+function resolveRepoTarget(req) {
+  const owner =
+    (req.query && req.query.owner) ||
+    (req.body && req.body.owner) ||
+    process.env.GITHUB_OWNER ||
+    '';
+  const repo =
+    (req.query && req.query.repo) ||
+    (req.body && req.body.repo) ||
+    process.env.GITHUB_REPO ||
+    '';
+  return { owner: String(owner).trim(), repo: String(repo).trim() };
+}
+
 // Helper para guardar variables en el archivo .env de forma atómica
 function writeEnvFile(vars) {
   const envPath = path.join(__dirname, '.env');
@@ -261,12 +276,12 @@ app.post('/api/branches', async (req, res) => {
 
 // --- Endpoints de Gestión de Pull Requests (PRs) ---
 
-// Listar Pull Requests abiertos
+// Listar Pull Requests abiertos (soporta ?owner=&repo=&state=)
 app.get('/api/pulls', async (req, res) => {
   try {
     const octokit = getOctokit();
-    const owner = process.env.GITHUB_OWNER;
-    const repo = process.env.GITHUB_REPO;
+    const { owner, repo } = resolveRepoTarget(req);
+    const state = (req.query && req.query.state) || 'open';
 
     if (!owner || !repo) {
       return res.status(400).json({ error: 'Configuración de repositorio incompleta.' });
@@ -275,7 +290,7 @@ app.get('/api/pulls', async (req, res) => {
     const response = await octokit.pulls.list({
       owner,
       repo,
-      state: 'open'
+      state
     });
 
     const pulls = await Promise.all(
@@ -332,13 +347,16 @@ app.get('/api/pulls', async (req, res) => {
   }
 });
 
-// Crear un Pull Request
+// Crear un Pull Request (soporta owner/repo opcionales en body o query)
 app.post('/api/pulls', async (req, res) => {
   try {
     const octokit = getOctokit();
-    const owner = process.env.GITHUB_OWNER;
-    const repo = process.env.GITHUB_REPO;
+    const { owner, repo } = resolveRepoTarget(req);
     const { title, headBranch, baseBranch, body } = req.body;
+
+    if (!owner || !repo) {
+      return res.status(400).json({ error: 'Configuración de repositorio incompleta.' });
+    }
 
     if (!title || !headBranch) {
       return res
@@ -365,6 +383,70 @@ app.post('/api/pulls', async (req, res) => {
     });
   } catch (err) {
     res.status(500).json({ error: 'Error al crear Pull Request: ' + err.message });
+  }
+});
+
+// Listar comentarios de conversación en un Pull Request
+app.get('/api/pulls/:number/comments', async (req, res) => {
+  try {
+    const octokit = getOctokit();
+    const { owner, repo } = resolveRepoTarget(req);
+    const { number } = req.params;
+
+    if (!owner || !repo) {
+      return res.status(400).json({ error: 'Configuración de repositorio incompleta.' });
+    }
+
+    const response = await octokit.issues.listComments({
+      owner,
+      repo,
+      issue_number: parseInt(number, 10)
+    });
+
+    res.json(
+      response.data.map(comment => ({
+        id: comment.id,
+        user: comment.user ? comment.user.login : 'unknown',
+        body: comment.body,
+        html_url: comment.html_url,
+        createdAt: comment.created_at
+      }))
+    );
+  } catch (err) {
+    res.status(500).json({ error: 'Error al listar comentarios del PR: ' + err.message });
+  }
+});
+
+// Añadir comentario de coordinación/revisión en un Pull Request
+app.post('/api/pulls/:number/comments', async (req, res) => {
+  try {
+    const octokit = getOctokit();
+    const { owner, repo } = resolveRepoTarget(req);
+    const { number } = req.params;
+    const { body } = req.body;
+
+    if (!owner || !repo) {
+      return res.status(400).json({ error: 'Configuración de repositorio incompleta.' });
+    }
+    if (!body || !String(body).trim()) {
+      return res.status(400).json({ error: 'El cuerpo del comentario (body) es obligatorio.' });
+    }
+
+    const response = await octokit.issues.createComment({
+      owner,
+      repo,
+      issue_number: parseInt(number, 10),
+      body: String(body)
+    });
+
+    res.json({
+      success: true,
+      message: `Comentario publicado en PR #${number}.`,
+      id: response.data.id,
+      html_url: response.data.html_url
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'Error al comentar en el Pull Request: ' + err.message });
   }
 });
 
